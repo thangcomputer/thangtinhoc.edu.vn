@@ -13,10 +13,8 @@ async function main() {
   const result = await prisma.user.updateMany({
     where: {
       OR: [
-        { fullName: "Admin Tin hoc 24h" },
-        { fullName: "Admin Tin học 24h" },
-        { fullName: { contains: "24h" } },
-        { fullName: { contains: "tinhoc24h" } },
+        { fullName: "Admin Thắng Tin học" },
+        { fullName: { contains: "thangtinhoc" } },
         { email: "admin@gmail.com" },
         { email: "thangtinhoc@gmail.com" },
       ],

@@ -532,8 +532,8 @@ ${(postData.content || '').substring(0, 12000)}`;
 }
 
 async function fetchOpenAIChat(prompt, modelName, jsonMode, temperature, maxTokens) {
-  const apiKey = getRandomKey();
-  if (!apiKey) throw new Error('No API Key');
+  const keys = getGeminiKeys();
+  if (keys.length === 0) throw new Error('No API Key');
   const baseURL = process.env.AI_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta/openai';
   
   const body = {
@@ -546,19 +546,36 @@ async function fetchOpenAIChat(prompt, modelName, jsonMode, temperature, maxToke
     body.response_format = { type: 'json_object' };
   }
 
-  const res = await fetch(`${baseURL}/chat/completions`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': 'Bearer ' + apiKey
-    },
-    body: JSON.stringify(body)
-  });
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data.error?.message || 'Unknown error');
+  let lastErrorMsg = 'Unknown error';
+
+  // Iterate over each key, and shuffle to distribute load
+  const shuffledKeys = [...keys].sort(() => Math.random() - 0.5);
+
+  for (const apiKey of shuffledKeys) {
+    try {
+      const res = await fetch(`${baseURL}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': 'Bearer ' + apiKey
+        },
+        body: JSON.stringify(body)
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        const msg = Array.isArray(data) ? data[0]?.error?.message : data.error?.message;
+        lastErrorMsg = msg || 'Unknown error';
+        console.error('[fetchOpenAIChat Error] API key attempt failed:', lastErrorMsg);
+        continue; // Try next key
+      }
+      return data.choices?.[0]?.message?.content || '';
+    } catch (e) {
+      lastErrorMsg = e.message;
+      console.error(`[fetchOpenAIChat Fetch Error]`, e.message);
+    }
   }
-  return data.choices?.[0]?.message?.content || '';
+
+  throw new Error(lastErrorMsg);
 }
 
 async function generateWithGemini(prompt, { jsonMode = true, temperature = 0.75, systemHint = true, useGrounding = false } = {}) {
