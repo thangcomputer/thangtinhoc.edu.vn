@@ -1,4 +1,4 @@
-﻿const express = require('express');
+const express = require('express');
 const router = express.Router();
 // using native fetch for OpenAI compatibility instead of @google/generative-ai
 const https = require('https');
@@ -354,7 +354,44 @@ function parseAIJson(text) {
   if (m) {
     try { return JSON.parse(m[0]); } catch { /* continue */ }
   }
+  // Sua JSON loi thuong gap: xuong dong/tab tran trong chuoi, bi cat cut giua chung (het token)
+  const start = clean.indexOf('{');
+  if (start >= 0) {
+    const repaired = repairJson(clean.slice(start));
+    try { return JSON.parse(repaired); } catch (e) {
+      console.error(`  [parseAIJson] repair failed: ${e.message} | len=${clean.length} | tail=${JSON.stringify(clean.slice(-120))}`);
+    }
+  }
   throw new Error('Cannot parse JSON from AI response');
+}
+
+function repairJson(s) {
+  let out = '';
+  let inStr = false;
+  let esc = false;
+  const stack = [];
+  for (const ch of s) {
+    if (inStr) {
+      if (esc) { out += ch; esc = false; continue; }
+      if (ch === '\\') { out += ch; esc = true; continue; }
+      if (ch === '"') { inStr = false; out += ch; continue; }
+      if (ch === '\n') { out += '\\n'; continue; }
+      if (ch === '\r') { continue; }
+      if (ch === '\t') { out += '\\t'; continue; }
+      out += ch;
+      continue;
+    }
+    if (ch === '"') inStr = true;
+    else if (ch === '{' || ch === '[') stack.push(ch === '{' ? '}' : ']');
+    else if (ch === '}' || ch === ']') stack.pop();
+    out += ch;
+  }
+  // Bi cat giua chung: dong chuoi + dong ngoac con mo
+  if (esc) out = out.slice(0, -1);
+  if (inStr) out += '"';
+  out = out.replace(/,\s*$/, '').replace(/,\s*"[^"]*"\s*:?\s*$/, '');
+  while (stack.length) out += stack.pop();
+  return out;
 }
 
 function stripHtml(html) {
@@ -594,8 +631,9 @@ async function fetchOpenAIChat(prompt, modelName, jsonMode, temperature, maxToke
         console.error('[fetchOpenAIChat Error] API key attempt failed:', lastErrorMsg);
         continue; // Try next key
       }
-      console.log(`  ⏱️ AI call ${body.model} ${((Date.now() - t0) / 1000).toFixed(1)}s (max_tokens=${maxTokens})`);
-      return data.choices?.[0]?.message?.content || '';
+      const choice = data.choices?.[0];
+      console.log(`  ⏱️ AI call ${body.model} ${((Date.now() - t0) / 1000).toFixed(1)}s (max_tokens=${maxTokens}, finish=${choice?.finish_reason}, out=${data.usage?.completion_tokens ?? '?'} tok)`);
+      return choice?.message?.content || '';
     } catch (e) {
       if (e.name === 'AbortError') {
         // Het thoi gian: khong thu key khac (se lai cham nhu vay) — bao loi ngay
@@ -611,7 +649,7 @@ async function fetchOpenAIChat(prompt, modelName, jsonMode, temperature, maxToke
   throw new Error(lastErrorMsg);
 }
 
-async function generateWithGemini(prompt, { jsonMode = true, temperature = 0.75, systemHint = true, useGrounding = false, maxTokens = 8192, timeoutMs = 110000 } = {}) {
+async function generateWithGemini(prompt, { jsonMode = true, temperature = 0.75, systemHint = true, useGrounding = false, maxTokens = 16384, timeoutMs = 110000 } = {}) {
   if (!getRandomKey()) return null;
 
   const fullPrompt = systemHint
@@ -912,10 +950,19 @@ router.post('/generate-post', authenticate, authorize('admin'), async (req, res)
   try {
     console.log(`  📝 [3] Gemini + Search writing (v${variantIndex + 1}, T=${temp})...`);
     // Endpoint OpenAI-compat khong co Google Search tool -> 1 lan goi duy nhat (truoc day goi 2 lan khi loi = gap doi thoi gian)
-    const g = await generateWithGemini(seoPrompt, { jsonMode: true, temperature: temp, useGrounding: false, timeoutMs: 120000 });
+    let g = await generateWithGemini(seoPrompt, { jsonMode: true, temperature: temp, useGrounding: false, timeoutMs: 120000 });
     usedSources.push('gemini');
     // Validate + sanitize response từ AI
-    const rawParsed = parseAIJson(g.text);
+    let rawParsed;
+    try {
+      rawParsed = parseAIJson(g.text);
+    } catch (parseErr) {
+      // JSON hong -> thu lai 1 lan neu con thoi gian
+      if (Date.now() - startTime > 75000) throw parseErr;
+      console.log('  🔁 [3] JSON lỗi — thử lại 1 lần...');
+      g = await generateWithGemini(seoPrompt, { jsonMode: true, temperature: Math.max(0.4, temp - 0.2), useGrounding: false, timeoutMs: 100000 });
+      rawParsed = parseAIJson(g.text);
+    }
     const validation = validateArticle(rawParsed, cleanTopic);
     if (!validation.valid) {
       throw new Error('AI response validation failed: ' + validation.warnings.join('; '));
