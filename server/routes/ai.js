@@ -1,4 +1,4 @@
-const express = require('express');
+﻿const express = require('express');
 const router = express.Router();
 // using native fetch for OpenAI compatibility instead of @google/generative-ai
 const https = require('https');
@@ -242,7 +242,7 @@ function htmlToPlainText(html) {
 function fetchUrlText(rawUrl, maxChars = 4500) {
   return new Promise((resolve) => {
     // Fallback timeout to guarantee resolution
-    const timeoutTimer = setTimeout(() => resolve(null), 10000);
+    const timeoutTimer = setTimeout(() => resolve(null), 6000);
     const done = (val) => { clearTimeout(timeoutTimer); resolve(val); };
 
     let parsed;
@@ -255,7 +255,7 @@ function fetchUrlText(rawUrl, maxChars = 4500) {
 
     const lib = parsed.protocol === 'http:' ? http : https;
     const req = lib.get(rawUrl, {
-      timeout: 10000,
+      timeout: 6000,
       headers: {
         'User-Agent': 'Mozilla/5.0 (compatible; ThangTinHocResearch/1.0; +https://thangtinhoc.edu.vn)',
         Accept: 'text/html,application/xhtml+xml',
@@ -831,8 +831,11 @@ router.post('/generate-post', authenticate, authorize('admin'), async (req, res)
 
   // [1] Thu thập nguồn mạng: Google CSE (nếu có) + Wikipedia/DuckDuckGo
   let webResults = [];
+  // Chay song song Google CSE + Wiki/DDG (truoc day chay lan luot)
+  const [gRes, fRes] = await Promise.allSettled([fetchGoogleSearch(cleanTopic), fetchFreeWebResearch(cleanTopic)]);
   try {
-    const googleResults = await fetchGoogleSearch(cleanTopic);
+    if (gRes.status === 'rejected') throw gRes.reason;
+    const googleResults = gRes.value;
     if (googleResults?.length) {
       webResults = mergeSearchResults(webResults, googleResults);
       usedSources.push('google-search');
@@ -843,7 +846,8 @@ router.post('/generate-post', authenticate, authorize('admin'), async (req, res)
   }
 
   try {
-    const freeResults = await fetchFreeWebResearch(cleanTopic);
+    if (fRes.status === 'rejected') throw fRes.reason;
+    const freeResults = fRes.value;
     if (freeResults?.length) {
       webResults = mergeSearchResults(webResults, freeResults);
       usedSources.push('web-sources');
@@ -863,9 +867,12 @@ router.post('/generate-post', authenticate, authorize('admin'), async (req, res)
 
   const googleContext = formatSearchContext(webResults);
 
-  // [2] Gemini + Google Search: tìm hiểu bài trên mạng
+  // [2] Buoc tom tat nguon bang AI: mac dinh BO QUA khi da co nguon web (nguon da duoc dua thang vao prompt viet bai)
+  //     -> tiet kiem 1 lan goi AI (~15-40s). Bat lai: AI_RESEARCH=on trong server/.env
+  console.log(`  ⏱️ Web research xong sau ${((Date.now() - startTime) / 1000).toFixed(1)}s`);
   let researchData = '';
-  if (hasGemini) {
+  const runResearch = process.env.AI_RESEARCH === 'on' || !googleContext;
+  if (hasGemini && runResearch) {
     try {
       researchData = await researchTopic(cleanTopic, googleContext);
       if (researchData) usedSources.push('gemini-web-research');
