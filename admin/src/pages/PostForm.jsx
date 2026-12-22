@@ -376,7 +376,7 @@ export default function PostForm() {
         topic: aiTopic,
         variantIndex: aiResults.length,
         avoid,
-      });
+      }, { timeout: 300000 });
       const { data: d, source, sourceInfo, elapsed, message, wordCount: serverWords, hasTables, success } = res.data;
 
       if (success === false) {

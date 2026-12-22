@@ -122,10 +122,12 @@ async function fetchFreeWebResearch(topic) {
     const wikiUrl = `https://vi.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(searchQ)}&srlimit=4&format=json&origin=*`;
     const wiki = await httpsGetJson(wikiUrl);
     const hits = wiki?.query?.search || [];
-    for (const h of hits) {
+    // Tai song song (truoc day tuan tu, moi trang toi da 12s)
+    const sums = await Promise.all(hits.map((h) =>
+      httpsGetJson(`https://vi.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(h.title)}`, 8000)));
+    for (const [idx, h] of hits.entries()) {
       const title = h.title;
-      const summaryUrl = `https://vi.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(title)}`;
-      const sum = await httpsGetJson(summaryUrl);
+      const sum = sums[idx];
       if (sum?.extract) {
         results.push({
           title: `Wikipedia: ${sum.title || title}`,
@@ -326,9 +328,10 @@ async function groundedWebDiscovery(cleanTopic, webContext = '') {
   const prompt = `Bạn PHẢI dùng Google Search để tìm bài viết / trang web thật về chủ đề sau, rồi tổng hợp.\n\nChủ đề search: "${cleanTopic}"\nThực thể: "${entity}"\nÝ định bài: ${intent}\nNăm: ${year}\n\n${webContext ? `Gợi ý URL/snippet đã có (đối chiếu thêm bằng Google Search):\n${webContext.slice(0, 5000)}\n` : ''}\n\nYÊU CẦU OUTPUT (tiếng Việt):\nA) Liệt kê 5–8 nguồn tìm được trên mạng: Tiêu đề | URL | 4–6 ý chính (diễn giải, không copy nguyên văn dài).\nB) Tổng hợp kiến thức thống nhất để viết bài (bullet).\nC) Với intent who_is: ưu tiên trang giới thiệu / profile; trả lời rõ "là ai?".\nD) Ghi rõ thông tin nào KHÔNG tìm thấy trên mạng (không bịa).\n\nCẤM bịa URL. CẤM viết giáo án lệch chủ đề.`;
 
   let lastErr;
-  for (const modelName of GEMINI_GROUNDING_MODELS) {
+  for (const modelName of resolveModels(GEMINI_GROUNDING_MODELS)) {
     try {
-      const text = await fetchOpenAIChat(prompt, modelName, false, 0.7, 8192);
+      // Ban tom tat nguon chi can ngan — gioi han token + thoi gian de khong lam cham ca quy trinh
+      const text = await fetchOpenAIChat(prompt, modelName, false, 0.5, 2048, 45000);
       if (text.length > 250) {
         console.log(`  ✅ [2a] Gemini Grounding discovery (${modelName}): ${text.length} chars`);
         return text;
@@ -337,7 +340,7 @@ async function groundedWebDiscovery(cleanTopic, webContext = '') {
       lastErr = err;
       const msg = err.message || '';
       console.error(`  ❌ Grounding ${modelName} failed: ${msg}`);
-      if (/api key not valid|unauthorized|429|quota|RESOURCE_EXHAUSTED|Invalid Auth key|ACCESS_TOKEN_TYPE_UNSUPPORTED/i.test(msg)) break;
+      if (/api key not valid|unauthorized|429|quota|RESOURCE_EXHAUSTED|Invalid Auth key|ACCESS_TOKEN_TYPE_UNSUPPORTED|service account|timeout/i.test(msg)) break;
     }
   }
   return '';
@@ -531,11 +534,21 @@ Nội dung hiện tại:
 ${(postData.content || '').substring(0, 12000)}`;
 }
 
-async function fetchOpenAIChat(prompt, modelName, jsonMode, temperature, maxTokens) {
+// Neu co AI_MODEL thi chi dung 1 model (tranh goi lap lai cung 1 model nhieu lan)
+function resolveModels(list) {
+  const forced = process.env.AI_MODEL?.trim();
+  return forced ? [forced] : list;
+}
+
+// Muc "suy nghi" cua Gemini: low = nhanh hon nhieu. Dat AI_REASONING_EFFORT=off de tat tham so nay.
+let reasoningSupported = true;
+
+async function fetchOpenAIChat(prompt, modelName, jsonMode, temperature, maxTokens, timeoutMs = 90000) {
   const keys = getGeminiKeys();
   if (keys.length === 0) throw new Error('No API Key');
   const baseURL = process.env.AI_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta/openai';
-  
+  const effort = (process.env.AI_REASONING_EFFORT || 'low').trim();
+
   const body = {
     model: process.env.AI_MODEL || modelName,
     messages: [{ role: 'user', content: prompt }],
@@ -545,6 +558,7 @@ async function fetchOpenAIChat(prompt, modelName, jsonMode, temperature, maxToke
   if (jsonMode) {
     body.response_format = { type: 'json_object' };
   }
+  if (effort !== 'off' && reasoningSupported) body.reasoning_effort = effort;
 
   let lastErrorMsg = 'Unknown error';
 
@@ -552,6 +566,9 @@ async function fetchOpenAIChat(prompt, modelName, jsonMode, temperature, maxToke
   const shuffledKeys = [...keys].sort(() => Math.random() - 0.5);
 
   for (const apiKey of shuffledKeys) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    const t0 = Date.now();
     try {
       const res = await fetch(`${baseURL}/chat/completions`, {
         method: 'POST',
@@ -559,26 +576,42 @@ async function fetchOpenAIChat(prompt, modelName, jsonMode, temperature, maxToke
           'Content-Type': 'application/json',
           'Authorization': 'Bearer ' + apiKey
         },
-        body: JSON.stringify(body)
+        body: JSON.stringify(body),
+        signal: ctrl.signal,
       });
       const data = await res.json();
       if (!res.ok) {
         const msg = Array.isArray(data) ? data[0]?.error?.message : data.error?.message;
-        lastErrorMsg = msg || 'Unknown error';
+        lastErrorMsg = msg || `HTTP ${res.status}`;
+        // Model khong ho tro reasoning_effort -> bo tham so va thu lai ngay voi key nay
+        if (body.reasoning_effort && res.status === 400 && /reasoning|thinking/i.test(lastErrorMsg)) {
+          console.warn('[fetchOpenAIChat] reasoning_effort not supported, retry without it');
+          reasoningSupported = false;
+          delete body.reasoning_effort;
+          clearTimeout(timer);
+          return fetchOpenAIChat(prompt, modelName, jsonMode, temperature, maxTokens, timeoutMs);
+        }
         console.error('[fetchOpenAIChat Error] API key attempt failed:', lastErrorMsg);
         continue; // Try next key
       }
+      console.log(`  ⏱️ AI call ${body.model} ${((Date.now() - t0) / 1000).toFixed(1)}s (max_tokens=${maxTokens})`);
       return data.choices?.[0]?.message?.content || '';
     } catch (e) {
+      if (e.name === 'AbortError') {
+        // Het thoi gian: khong thu key khac (se lai cham nhu vay) — bao loi ngay
+        throw new Error(`AI timeout sau ${Math.round(timeoutMs / 1000)}s`);
+      }
       lastErrorMsg = e.message;
       console.error(`[fetchOpenAIChat Fetch Error]`, e.message);
+    } finally {
+      clearTimeout(timer);
     }
   }
 
   throw new Error(lastErrorMsg);
 }
 
-async function generateWithGemini(prompt, { jsonMode = true, temperature = 0.75, systemHint = true, useGrounding = false } = {}) {
+async function generateWithGemini(prompt, { jsonMode = true, temperature = 0.75, systemHint = true, useGrounding = false, maxTokens = 8192, timeoutMs = 110000 } = {}) {
   if (!getRandomKey()) return null;
 
   const fullPrompt = systemHint
@@ -589,17 +622,17 @@ async function generateWithGemini(prompt, { jsonMode = true, temperature = 0.75,
     ? `${fullPrompt}\n\nTrả về ĐÚNG một JSON hợp lệ (không markdown fence). Nếu vừa search web, hãy lồng ý từ kết quả search vào content và liệt kê URL thật ở mục Nguồn tham khảo.`
     : fullPrompt;
 
-  const models = useGrounding ? GEMINI_GROUNDING_MODELS : GEMINI_WRITE_MODELS;
+  const models = resolveModels(useGrounding ? GEMINI_GROUNDING_MODELS : GEMINI_WRITE_MODELS);
   let lastErr;
   for (const modelName of models) {
     for (let attempt = 1; attempt <= 2; attempt++) {
       try {
-        const text = await fetchOpenAIChat(finalPrompt, modelName, jsonMode && !useGrounding, temperature, 8192);
+        const text = await fetchOpenAIChat(finalPrompt, modelName, jsonMode && !useGrounding, temperature, maxTokens, timeoutMs);
         if (text?.trim()) return { text, model: modelName, grounded: !!useGrounding };
       } catch (err) {
         lastErr = err;
         const msg = err.message || '';
-        if (/api key not valid|unauthorized|429|quota|RESOURCE_EXHAUSTED|Invalid Auth key|ACCESS_TOKEN_TYPE_UNSUPPORTED/i.test(msg)) {
+        if (/api key not valid|unauthorized|429|quota|RESOURCE_EXHAUSTED|Invalid Auth key|ACCESS_TOKEN_TYPE_UNSUPPORTED|service account|timeout/i.test(msg)) {
           console.error(`  ❌ [Fatal AI Error] ${msg}`);
           throw err;
         }
@@ -632,7 +665,7 @@ ${webContext ? `Nguồn:\n${webContext.slice(0, 10000)}\n` : ''}
 Bullet: khái niệm, thao tác, lỗi hay gặp, PAA, bảng, URL thật. CẤM bịa %.`;
 
   try {
-    const simple = await generateWithGemini(researchPrompt, { jsonMode: false, temperature: 0.35, systemHint: false });
+    const simple = await generateWithGemini(researchPrompt, { jsonMode: false, temperature: 0.35, systemHint: false, maxTokens: 2048, timeoutMs: 45000 });
     if (simple?.text) {
       console.log(`  ✅ [2b] Gemini research từ nguồn đã tải: ${simple.text.length} chars`);
       return simple.text;
@@ -643,8 +676,10 @@ Bullet: khái niệm, thao tác, lỗi hay gặp, PAA, bảng, URL thật. CẤM
   return '';
 }
 
-async function ensureQualityContent(postData, cleanTopic, writerLabel) {
+async function ensureQualityContent(postData, cleanTopic, writerLabel, startTime = Date.now()) {
   const words = countWords(postData.content);
+  // Da ton qua nhieu thoi gian -> khong goi them AI de mo rong (tranh timeout phia trinh duyet/proxy)
+  if (Date.now() - startTime > 90000) return postData;
   const tables = hasDataTable(postData.content);
   // Chỉ expand khi quá ngắn; thiếu bảng vẫn chấp nhận nếu đủ dài + có nguồn
   if (words >= MIN_ARTICLE_WORDS) return postData;
@@ -655,7 +690,7 @@ async function ensureQualityContent(postData, cleanTopic, writerLabel) {
 
   if (getRandomKey()) {
     try {
-      const g = await generateWithGemini(expandPrompt, { jsonMode: true });
+      const g = await generateWithGemini(expandPrompt, { jsonMode: true, timeoutMs: 90000 });
       const expanded = normalizePostData(parseAIJson(g.text), cleanTopic);
       if (countWords(expanded.content) > words) {
         console.log(`  ✅ Expanded via ${g.model} — ${countWords(expanded.content)} words`);
@@ -861,7 +896,7 @@ router.post('/generate-post', authenticate, authorize('admin'), async (req, res)
   const seoPrompt = buildSEOPrompt(cleanTopic, researchData, googleContext, variantIndex, avoid, cleanTopic);
 
   const finalize = async (postData, writerLabel) => {
-    postData = await ensureQualityContent(postData, cleanTopic, writerLabel);
+    postData = await ensureQualityContent(postData, cleanTopic, writerLabel, startTime);
     postData.content = ensureSourcesSection(postData.content, webResults);
     return postData;
   };
@@ -869,18 +904,9 @@ router.post('/generate-post', authenticate, authorize('admin'), async (req, res)
   // [3] Viết bài — ưu tiên Gemini kèm Google Search grounding
   try {
     console.log(`  📝 [3] Gemini + Search writing (v${variantIndex + 1}, T=${temp})...`);
-    let g;
-    try {
-      g = await generateWithGemini(seoPrompt, { jsonMode: true, temperature: temp, useGrounding: true });
-      usedSources.push('gemini-grounded-write');
-    } catch (groundErr) {
-      console.log(`  ⏭️ [3] Grounded write fail: ${groundErr.message?.slice(0, 100)} — fallback no-tool`);
-      if (/api key not valid|unauthorized|ACCESS_TOKEN_TYPE_UNSUPPORTED/i.test(groundErr.message)) {
-        throw groundErr; // Rethrow to outer catch
-      }
-      g = await generateWithGemini(seoPrompt, { jsonMode: true, temperature: temp, useGrounding: false });
-      usedSources.push('gemini');
-    }
+    // Endpoint OpenAI-compat khong co Google Search tool -> 1 lan goi duy nhat (truoc day goi 2 lan khi loi = gap doi thoi gian)
+    const g = await generateWithGemini(seoPrompt, { jsonMode: true, temperature: temp, useGrounding: false, timeoutMs: 120000 });
+    usedSources.push('gemini');
     // Validate + sanitize response từ AI
     const rawParsed = parseAIJson(g.text);
     const validation = validateArticle(rawParsed, cleanTopic);
@@ -898,16 +924,22 @@ router.post('/generate-post', authenticate, authorize('admin'), async (req, res)
     return res.json(buildResponsePayload(postData, cleanTopic, usedSources, startTime, g.model, variantIndex));
   } catch (e) {
     console.error(`  ❌ [3] Gemini write: ${e.message}`);
-    if (/api key not valid|unauthorized|ACCESS_TOKEN_TYPE_UNSUPPORTED/i.test(e.message)) {
+    if (/api key not valid|unauthorized|ACCESS_TOKEN_TYPE_UNSUPPORTED|service account/i.test(e.message)) {
       return res.status(401).json({
         success: false,
-        message: 'API Key không hợp lệ. Vui lòng lấy key AIza... từ Google AI Studio (https://aistudio.google.com/apikey) thay vì dùng token OAuth.'
+        message: 'API Key không hợp lệ hoặc đã bị vô hiệu hóa. Tạo key mới tại https://aistudio.google.com/apikey rồi cập nhật GEMINI_API_KEYS.'
       });
     }
     if (/429|quota|RESOURCE_EXHAUSTED/i.test(e.message)) {
       return res.status(429).json({
         success: false,
         message: 'API Key đã hết hạn mức (Quota Exceeded). Vui lòng đổi key khác.'
+      });
+    }
+    if (/timeout/i.test(e.message)) {
+      return res.status(504).json({
+        success: false,
+        message: 'AI phản hồi quá lâu (timeout). Thử lại hoặc rút gọn chủ đề.'
       });
     }
   }
